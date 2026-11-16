@@ -1,0 +1,42 @@
+schema: spec-driven
+
+context: |
+  Language: Spanish
+  All artifacts must be written in Spanish.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+  Proyecto nuevo: S24 Webcam. El plan de referencia es PLAN_MVP.md.
+  Apps nativas: PC Windows 11 en C++20/Win32/CMake, Android en Kotlin/Compose.
+  MVP: Camera2, MediaCodec H.264, USB mediante ADB, Media Foundation/D3D11,
+  cámara virtual, selección de lentes, controles manuales y reconexión.
+  Windows 11 se verificó en un PC x64 build 26200; falta consultar Android/One UI y las capacidades concretas al conectar el S24 físico.
+  Wi-Fi con WebRTC queda para un cambio posterior, igual que 4K, HDR y audio.
+  No hay backend ni nube. Node/npm se usa únicamente para OpenSpec.
+  Preferir módulos pequeños dentro de dos aplicaciones y un solo repositorio.
+
+rules:
+  tasks:
+    - Crear exactamente dos tareas implementables con checkbox, una por fase del MVP.
+    - Incluir criterios de aceptación en texto sin agregar checkboxes adicionales.
+    - Mantener las tareas pendientes hasta implementar y verificar la funcionalidad.
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always state what is out of scope
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing

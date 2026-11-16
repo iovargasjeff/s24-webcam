@@ -1,0 +1,40 @@
+# Dependencias y herramientas locales
+node_modules/
+**/.deps/
+.agents/
+.codex/
+# IDE, caches y configuracion de cada equipo
+.vs/
+.idea/
+.gradle/
+.kotlin/
+**/build/
+**/out/
+android/local.properties
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+# Artefactos de compilacion
+*.apk
+*.aab
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.obj
+*.nupkg
+*.zip
+# Diagnosticos y datos locales
+*.log
+**/s24-*.txt
+**/settings.ini
+.env
+.env.*
+!.env.example
+# Firmas y credenciales
+*.jks
+*.keystore
+*.p12
+*.pfx

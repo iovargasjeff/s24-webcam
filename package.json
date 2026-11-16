@@ -1,0 +1,14 @@
+{
+  "name": "s24-webcam-planning",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Herramientas de especificación del MVP S24 Webcam; apps nativas C++ y Kotlin.",
+  "scripts": {
+    "spec": "openspec",
+    "spec:validate": "openspec validate --all --strict",
+    "spec:status": "openspec status --change build-usb-webcam-mvp"
+  },
+  "devDependencies": {
+    "@fission-ai/openspec": "2.0.0"
+  }
+}
