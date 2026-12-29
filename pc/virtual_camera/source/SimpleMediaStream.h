@@ -8,6 +8,7 @@
 #include "SimpleMediaSource.h"
 #include "VirtualCameraMediaSource.h"
 #include <string>
+#include <deque>
 
 namespace winrt::WindowsSample::implementation
 {
@@ -47,6 +48,12 @@ namespace winrt::WindowsSample::implementation
         uint32_t GetRGBMask() { winrt::slim_lock_guard lock(m_Lock);  return m_rgbMask; }
 
     private:
+        struct SampleCallback;
+        _Requires_lock_held_(m_Lock) HRESULT ScheduleSample();
+        _Requires_lock_held_(m_Lock) HRESULT DeliverSample(IUnknown* token, LONGLONG timestamp);
+        _Requires_lock_held_(m_Lock) void CancelSamples();
+        void OnSampleDue(std::uint64_t generation);
+
         _Requires_lock_held_(m_Lock) HRESULT _CheckShutdownRequiresLock();
         _Requires_lock_held_(m_Lock) HRESULT _SetStreamAttributes(IMFAttributes* pAttributeStore);
         _Requires_lock_held_(m_Lock) HRESULT _SetStreamDescriptorAttributes(IMFAttributes* pAttributeStore);
@@ -67,6 +74,13 @@ namespace winrt::WindowsSample::implementation
         bool m_bIsShutdown = false;
         bool m_bSelected = false;
         MF_STREAM_STATE m_streamState = MF_STREAM_STATE_STOPPED;
+        UINT64 m_frameDuration = 0;
+        LONGLONG m_nextSampleTime = 0;
+        wil::unique_handle m_sampleTimer;
+        MFWORKITEM_KEY m_sampleWorkItem = 0;
+        std::uint64_t m_sampleGeneration = 0;
+        wil::com_ptr_nothrow<IMFAsyncCallback> m_sampleCallback;
+        std::deque<wil::com_ptr_nothrow<IUnknown>> m_sampleRequests;
         uint32_t m_rgbMask = KSPROPERTY_SIMPLEMEDIASOURCE_CUSTOMCONTROL_COLORMODE_BLUE;
 
         DWORD m_dwStreamId = 0;

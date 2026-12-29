@@ -4,7 +4,7 @@
 #include "AdbClient.h"
 #include "ControlChannel.h"
 #include "H264Decoder.h"
-#include "SharedFrame.h"
+#include "VirtualCameraOutput.h"
 #include "VideoProtocol.h"
 #include "VirtualCameraRegistration.h"
 
@@ -21,6 +21,7 @@
 #include <sstream>
 #include <deque>
 #include <condition_variable>
+#include <utility>
 
 namespace s24 {
 namespace {
@@ -29,7 +30,6 @@ constexpr wchar_t preview_class[] = L"S24WebcamPreview";
 constexpr UINT msg_status = WM_APP + 1;
 constexpr UINT msg_cameras = WM_APP + 2;
 constexpr UINT msg_metrics = WM_APP + 3;
-constexpr UINT msg_preview = WM_APP + 4;
 constexpr int id_device = 1001;
 constexpr int id_find = 1002;
 constexpr int id_connect = 1003;
@@ -49,8 +49,6 @@ constexpr int id_profile = 1016, id_bitrate = 1017;
 struct CaptureProfile { UINT width,height,fps,bitrate; const wchar_t* name; };
 constexpr CaptureProfile profiles[]={{1920,1080,30,20000000,L"1080p30 · calidad"},
  {1920,1080,60,24000000,L"1080p60 · fluidez"},{3840,2160,30,40000000,L"4K30 · detalle"}};
-constexpr std::uint32_t preview_width = 1920;
-constexpr std::uint32_t preview_height = 1080;
 
 std::wstring utf8_to_wide(const std::string& value) {
     if (value.empty()) return {};
@@ -219,9 +217,6 @@ void App::create_controls() {
     metrics_label_ = make(L"STATIC", L"Sin video", 0, 0, 16, 190, 1080, 22);
     preview_ = CreateWindowExW(WS_EX_CLIENTEDGE, preview_class, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
         16, 220, 1068, 580, window_, nullptr, instance_, this);
-    const auto userSid = frames::current_user_sid();
-    frame_writer_.set_mapping_name(frames::mapping_name_for_sid(userSid));
-    (void)frame_writer_.open_existing(); // The Local Service camera source creates it on first activation.
     SetTimer(preview_,1,16,nullptr);
     refresh_devices();
 }
@@ -360,8 +355,13 @@ void App::stop_stream() {
     streaming_desired_ = false;
     refresh_profile_controls();
     send_command("{\"type\":\"stop\",\"requestId\":\"stop\"}");
-    frame_writer_.clear_no_signal();
-    { std::lock_guard lock(preview_mutex_); latest_frame_.reset(); }
+    {
+        std::lock_guard lock(preview_mutex_);
+        latest_frame_.reset();
+        pending_camera_frame_.reset();
+        clear_camera_frame_ = true;
+    }
+    camera_frame_ready_.notify_one();
     if (preview_) InvalidateRect(preview_, nullptr, FALSE);
     post_status(L"Captura detenida. El dispositivo ADB continúa conectado.");
 }
@@ -696,6 +696,50 @@ void App::receive_video(SOCKET socket, std::stop_token token) {
     std::mutex mutex;std::condition_variable ready;std::deque<Packet> queue;
     bool done=false,awaitingKey=true;std::vector<std::uint8_t> config;
     std::atomic<unsigned> dropped{0}; std::atomic<unsigned long long> encodedBytes{0};
+    std::atomic<unsigned> published{0};
+    bool publicationDone = false;
+    std::jthread cameraWorker([&] {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(com)) {
+            post_status(L"No se pudo iniciar el hilo de la cámara virtual.");
+            return;
+        }
+        {
+            frames::SharedFrameWriter writer;
+            writer.set_mapping_name(frames::mapping_name_for_sid(frames::current_user_sid()));
+            VirtualCameraOutput output(writer);
+            bool errorReported = false;
+            for (;;) {
+                std::shared_ptr<const PreviewFrame> frame;
+                bool clear = false;
+                {
+                    std::unique_lock lock(preview_mutex_);
+                    camera_frame_ready_.wait(lock, [&] {
+                        return publicationDone || clear_camera_frame_ || pending_camera_frame_;
+                    });
+                    if (publicationDone) break;
+                    frame.swap(pending_camera_frame_);
+                    clear = std::exchange(clear_camera_frame_, false);
+                }
+                if (clear) writer.clear_no_signal();
+                if (!frame) continue;
+
+                const HRESULT hr = frame->sample
+                    ? output.publish(frame->sample.Get(), frame->width, frame->height, frame->color, frame->sequence)
+                    : output.publish(frame->nv12, frame->width, frame->height, frame->color, frame->sequence);
+                if (hr == S_OK) {
+                    ++published;
+                    errorReported = false;
+                } else if (FAILED(hr) && !errorReported) {
+                    post_status(std::format(L"No se pudo publicar en la cámara virtual: 0x{:08X}",
+                                            static_cast<unsigned>(hr)));
+                    errorReported = true;
+                }
+            }
+            writer.clear_no_signal();
+        }
+        CoUninitialize();
+    });
     std::jthread decoderWorker([&](std::stop_token) {
         const HRESULT com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         if(FAILED(MFStartup(MF_VERSION))) {post_status(L"Media Foundation no pudo iniciar.");shutdown(socket,SD_BOTH);if(SUCCEEDED(com))CoUninitialize();return;}
@@ -707,18 +751,35 @@ void App::receive_video(SOCKET socket, std::stop_token token) {
             const double elapsed=std::chrono::duration<double>(now-last).count();
             if(elapsed>=1) {
                 const auto bytes=encodedBytes.exchange(0);
-                post_metrics(std::format(L"{}×{} | Decodificados: {} | FPS actuales: {:.1f} | H.264 recibido: {:.1f} Mbit/s | recuperaciones: {} | Direct3D 11",
-                    width,height,frames,intervalFrames/elapsed,bytes*8.0/elapsed/1000000.0,dropped.load()));
+                post_metrics(std::format(L"{}×{} | FPS captura: {:.1f} | FPS publicados: {:.1f} | H.264: {:.1f} Mbit/s | recuperaciones: {}",
+                    width,height,intervalFrames/elapsed,published.exchange(0)/elapsed,bytes*8.0/elapsed/1000000.0,dropped.load()));
                 intervalFrames=0;last=now;
             }
         };
-        H264Decoder decoder([&](const std::vector<std::uint8_t>& nv12,std::uint64_t,UINT width,UINT height) {
-            update_preview(nv12,width,height);countFrame(width,height);
-        });
-        decoder.set_gpu_callback([&](IMFSample* sample,UINT width,UINT height) {
-            auto frame=std::make_shared<PreviewFrame>();frame->sample=sample;frame->width=width;frame->height=height;
-            {std::lock_guard lock(preview_mutex_);latest_frame_=std::move(frame);}
+        auto queueFrame = [&](std::shared_ptr<PreviewFrame> frame, UINT width, UINT height) {
+            frame->width = width;
+            frame->height = height;
+            frame->sequence = frames + 1;
+            {
+                std::lock_guard lock(preview_mutex_);
+                if (!streaming_desired_) return;
+                latest_frame_ = frame;
+                pending_camera_frame_ = std::move(frame);
+            }
+            camera_frame_ready_.notify_one();
             countFrame(width,height);
+        };
+        H264Decoder decoder([&](const std::vector<std::uint8_t>& nv12,std::uint64_t,UINT width,UINT height,VideoColor color) {
+            auto frame = std::make_shared<PreviewFrame>();
+            frame->nv12 = nv12;
+            frame->color = color;
+            queueFrame(std::move(frame), width, height);
+        });
+        decoder.set_gpu_callback([&](IMFSample* sample,UINT width,UINT height,VideoColor color) {
+            auto frame = std::make_shared<PreviewFrame>();
+            frame->sample = sample;
+            frame->color = color;
+            queueFrame(std::move(frame), width, height);
         });
         std::vector<std::uint8_t> installed;
         for(;;) {
@@ -756,13 +817,14 @@ void App::receive_video(SOCKET socket, std::stop_token token) {
         queue.push_back({header,std::move(payload),false});ready.notify_one();
     }
     {std::lock_guard lock(mutex);done=true;queue.clear();}ready.notify_one();decoderWorker.join();
-    frame_writer_.clear_no_signal();
-    {std::lock_guard lock(preview_mutex_);latest_frame_.reset();}
-}
-
-void App::update_preview(const std::vector<std::uint8_t>& nv12,UINT width,UINT height) {
-    auto frame=std::make_shared<PreviewFrame>();frame->nv12=nv12;frame->width=width;frame->height=height;
-    std::lock_guard lock(preview_mutex_);latest_frame_=std::move(frame);
+    {
+        std::lock_guard lock(preview_mutex_);
+        latest_frame_.reset();
+        pending_camera_frame_.reset();
+        publicationDone = true;
+    }
+    camera_frame_ready_.notify_one();
+    cameraWorker.join();
 }
 void App::present_preview() {
     std::shared_ptr<const PreviewFrame> frame;
@@ -774,33 +836,10 @@ void App::present_preview() {
     RECT bounds{};GetClientRect(preview_,&bounds);
     if(presented_frame_==frame && EqualRect(&bounds,&last_preview_bounds_))return;
     last_preview_bounds_=bounds;
-    const HRESULT hr=frame->sample?gpu_preview_.render_surface(preview_,frame->sample.Get(),frame->width,frame->height):
-        gpu_preview_.render(preview_,frame->nv12,frame->width,frame->height);
+    const HRESULT hr=frame->sample?gpu_preview_.render_surface(preview_,frame->sample.Get(),frame->width,frame->height,frame->color):
+        gpu_preview_.render(preview_,frame->nv12,frame->width,frame->height,frame->color);
     if(FAILED(hr) && !gpu_error_reported_) {post_status(std::format(L"Direct3D no pudo presentar el video: 0x{:08X}",static_cast<unsigned>(hr)));gpu_error_reported_=true;}
     if(SUCCEEDED(hr))gpu_error_reported_=false;
-    if(presented_frame_!=frame && GetTickCount64()-last_publish_>=33 && frame_writer_.open_existing()) {
-        if(frame->sample) {
-            std::vector<std::uint8_t> scaled;
-            if(SUCCEEDED(gpu_preview_.download_1080(scaled)))frame_writer_.write_nv12(scaled.data(),1920,1080,1920,0,0);
-            else post_status(L"No se pudo convertir la superficie GPU para la cámara virtual.");
-        } else if(frame->width==1920 && frame->height==1080)
-            frame_writer_.write_nv12(frame->nv12.data(),1920,1080,1920,0,0);
-        else if(frame->width==3840 && frame->height==2160) {
-            std::vector<std::uint8_t> scaled(frames::frame_bytes);
-            const BYTE* src=frame->nv12.data();
-            for(UINT y=0;y<1080;++y)for(UINT x=0;x<1920;++x) {
-                size_t at=static_cast<size_t>(y*2)*3840+x*2;
-                scaled[static_cast<size_t>(y)*1920+x]=static_cast<BYTE>((src[at]+src[at+1]+src[at+3840]+src[at+3841]+2)/4);
-            }
-            const BYTE* uv=src+3840*2160;BYTE* target=scaled.data()+1920*1080;
-            for(UINT y=0;y<540;++y)for(UINT x=0;x<1920;x+=2)for(UINT c=0;c<2;++c) {
-                size_t at=static_cast<size_t>(y*2)*3840+x*2+c;
-                target[static_cast<size_t>(y)*1920+x+c]=static_cast<BYTE>((uv[at]+uv[at+2]+uv[at+3840]+uv[at+3842]+2)/4);
-            }
-            frame_writer_.write_nv12(scaled.data(),1920,1080,1920,0,0);
-        }
-        last_publish_=GetTickCount64();
-    }
     presented_frame_=std::move(frame);
 }
 void App::paint_preview(HDC dc,const RECT& bounds) {

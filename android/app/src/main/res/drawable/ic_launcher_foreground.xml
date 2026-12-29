@@ -1,0 +1,31 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist outer camera lens ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F3F4F6"
+        android:strokeWidth="4.5"
+        android:pathData="M54,54m-22,0a22,22 0,1 1,44 0a22,22 0,1 1,-44 0" />
+    <!-- Inner optical glass ring -->
+    <path
+        android:fillColor="#1F2937"
+        android:strokeColor="#9CA3AF"
+        android:strokeWidth="2.2"
+        android:pathData="M54,54m-11.5,0a11.5,11.5 0,1 1,23 0a11.5,11.5 0,1 1,-23 0" />
+    <!-- Center lens core -->
+    <path
+        android:fillColor="#0B0F14"
+        android:pathData="M54,54m-5.5,0a5.5,5.5 0,1 1,11 0a5.5,5.5 0,1 1,-11 0" />
+    <!-- Subtle specular reflection -->
+    <path
+        android:fillColor="#E5E7EB"
+        android:fillAlpha="0.85"
+        android:pathData="M50.5,50.5m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0" />
+    <!-- Minimalist emerald live indicator dot -->
+    <path
+        android:fillColor="#22C55E"
+        android:pathData="M73,35m-4,0a4,4 0,1 1,8 0a4,4 0,1 1,-8 0" />
+</vector>

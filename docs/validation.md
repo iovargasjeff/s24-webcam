@@ -27,7 +27,7 @@ Sesiones de 15 segundos con cámara principal 0, incluyendo arranque y presentac
 
 La primera implementación con decodificación CPU/presentación GPU obtuvo aproximadamente 11 FPS a 4K; la ruta final evita regresar cada cuadro de vista previa a CPU. Los resultados son ensayos cortos en este equipo, no garantías de estabilidad térmica ni latencia total.
 
-La cámara virtual permanece en **1920×1080/30**, incluso con captura 4K30 o 1080p60. La mayor resolución se conserva en la vista previa; se convierte a 1080p para las videollamadas. El lector puede muestrear el cuadro más reciente a su propio ritmo.
+En la compilación de noviembre, la cámara virtual salía a 1920×1080/30 en los tres perfiles. La actualización de diciembre añade la negociación de 60 FPS y conserva la salida 1080p.
 
 Evidencia local (generada, excluida de Git): pc/build/device-capabilities.json, profile-validation.json, profile-validation-dxva.json, profile-validation-gpu-surfaces.json, camera-probe-result.txt y virtual-camera-live-result.txt.
 
@@ -48,3 +48,9 @@ Las dos tareas OpenSpec siguen abiertas hasta completar estos criterios. El camb
 ## Revisión previa a publicación
 
 El último ajuste usa flush para recuperar una cola saturada sin recrear el dispositivo gráfico con una configuración sin cambios. Solicita un mínimo de superficies de salida al MFT. Compila, pero la verificación en la interfaz final se interrumpió; las pruebas directas previas no acreditan esa recuperación. No se declara cerrada la aceptación de OpenSpec.
+
+## Salida virtual, 5 de diciembre de 2026
+
+- En la versión anterior, un consumidor que solicitaba cuadros en un bucle recibió aproximadamente 580 muestras por segundo de la fuente nominal de 30 FPS. La fuente nueva entrega las muestras a la cadencia negociada. Las pruebas directas con patrón de color verificaron unos 30 y 60 FPS en NV12 y RGB32.
+- FFprobe y Media Foundation identificaron rango completo y matriz BT.601 en el H.264 recibido, aunque el encoder había aceptado una solicitud de BT.709 limitado. El visor interpreta el formato decodificado. La cámara virtual convierte al rango y la matriz que anuncia.
+- El ensayo USB con el Galaxy S24 y la DLL compilada publicó 216 de 216 cuadros a 1080p30, 431 de 431 a 1080p60 y 217 de 217 en la conversión 4K30 a 1080p30. El consumidor directo recibió video real en los tres perfiles. Los conteos corresponden a sesiones cortas con arranque y una escena oscura. No miden latencia ni equivalencia visual en OBS.

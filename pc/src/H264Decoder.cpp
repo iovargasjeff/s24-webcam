@@ -22,6 +22,12 @@ std::wstring hr_message(HRESULT hr) {
     return message + L" (0x" + std::to_wstring(static_cast<unsigned long>(hr)) + L")";
 }
 
+VideoColor read_color(IMFMediaType* type) noexcept {
+    const auto range = MFGetAttributeUINT32(type, MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+    const auto matrix = MFGetAttributeUINT32(type, MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+    return {matrix != MFVideoTransferMatrix_BT601, range == MFNominalRange_0_255};
+}
+
 bool make_input_type(IMFMediaType** result, const std::vector<std::uint8_t>& config,
                      std::uint32_t width, std::uint32_t height, std::uint32_t fps) {
     wil::com_ptr_nothrow<IMFMediaType> type;
@@ -49,6 +55,8 @@ void H264Decoder::reset() noexcept {
         transform_ = nullptr;
     }
     width_ = height_ = fps_ = 0;
+    color_ = {};
+    color_known_ = false;
     hardware_active_=false;device_manager_.Reset();context_.Reset();device_.Reset();
 }
 void H264Decoder::flush(const std::vector<std::uint8_t>& config) {
@@ -198,6 +206,8 @@ bool H264Decoder::drain(std::wstring& error) {
             if (!type) { error = L"El decodificador no anuncia salida NV12."; return false; }
             hr = transform_->SetOutputType(0, type.get(), 0);
             if (FAILED(hr)) { error = L"El decodificador cambió a un formato no compatible: " + hr_message(hr); return false; }
+            color_ = read_color(type.get());
+            color_known_ = true;
             continue;
         }
         if (FAILED(hr)) { error = L"Error al decodificar H.264: " + hr_message(hr); return false; }
@@ -212,12 +222,19 @@ bool H264Decoder::drain(std::wstring& error) {
 
 bool H264Decoder::consume_output(IMFSample* sample, std::wstring& error) {
     if (!sample) { error = L"El decodificador produjo un cuadro vacío."; return false; }
+    if (!color_known_) {
+        wil::com_ptr_nothrow<IMFMediaType> type;
+        if (SUCCEEDED(transform_->GetOutputCurrentType(0, &type))) {
+            color_ = read_color(type.get());
+            color_known_ = true;
+        }
+    }
     wil::com_ptr_nothrow<IMFMediaBuffer> buffer;
     HRESULT hr = sample->GetBufferByIndex(0,&buffer);
     if(SUCCEEDED(hr) && gpu_callback_) {
         wil::com_ptr_nothrow<IMFDXGIBuffer> dxgi;
         if(SUCCEEDED(buffer->QueryInterface(IID_PPV_ARGS(&dxgi)))) {
-            gpu_callback_(sample,width_,height_);return true;
+            gpu_callback_(sample,width_,height_,color_);return true;
         }
     }
     if(SUCCEEDED(hr)) {
@@ -264,7 +281,7 @@ bool H264Decoder::consume_output(IMFSample* sample, std::wstring& error) {
     LONGLONG time{};
     if (FAILED(sample->GetSampleTime(&time))) time = 0;
     unlock();
-    if (callback_) callback_(packed, static_cast<std::uint64_t>(time), width_, height_);
+    if (callback_) callback_(packed, static_cast<std::uint64_t>(time), width_, height_,color_);
     return true;
 }
 } // namespace s24

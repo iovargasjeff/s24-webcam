@@ -2,7 +2,7 @@
 #include "H264Decoder.h"
 #include "VideoProtocol.h"
 #include "GpuPreview.h"
-#include "SharedFrame.h"
+#include "VirtualCameraOutput.h"
 #include <mfapi.h>
 #include <ws2tcpip.h>
 #include <chrono>
@@ -17,9 +17,12 @@ int main(int argc, char** argv) {
     HRESULT gpuResult=S_OK;
     const bool publish=argc>6 && std::string(argv[6])=="--publish";
     s24::frames::SharedFrameWriter writer;
-    writer.set_mapping_name(s24::frames::mapping_name_for_sid(s24::frames::current_user_sid()));
+    const auto sid = s24::frames::current_user_sid();
+    const bool direct = argc > 7 && std::string(argv[7]) == "--direct";
+    writer.set_mapping_name(direct ? L"Local\\S24WebcamProbe_" + sid : s24::frames::mapping_name_for_sid(sid));
+    s24::VirtualCameraOutput output(writer);
     unsigned published=0;
-    ULONGLONG lastPublished=0;
+    HRESULT publishResult=S_OK;
     WSADATA w{}; WSAStartup(MAKEWORD(2,2), &w);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED); MFStartup(MF_VERSION);
     SOCKET s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
@@ -27,19 +30,22 @@ int main(int argc, char** argv) {
     if(connect(s,reinterpret_cast<sockaddr*>(&a),sizeof(a))) return 3;
     DWORD timeout=10000; setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char*>(&timeout),sizeof(timeout));
     unsigned frames=0; std::wstring error;
-    s24::H264Decoder decoder([&](const auto& pixels, auto, auto, auto){
+    s24::H264Decoder decoder([&](const auto& pixels, auto, auto, auto, s24::VideoColor color){
         if(pixels.size()==static_cast<size_t>(width)*height*3/2) ++frames;
-        gpuResult=gpu.render(window,pixels,width,height);
+        gpuResult=gpu.render(window,pixels,width,height,color);
+        if (publish) {
+            const HRESULT hr = output.publish(pixels, width, height, color, frames);
+            if (hr == S_OK) ++published;
+            if (FAILED(hr)) publishResult = hr;
+        }
         if(frames==60) { auto [lo,hi]=std::minmax_element(pixels.begin(),pixels.begin()+static_cast<size_t>(width)*height); std::cout<<"Y range="<<int(*lo)<<","<<int(*hi)<<std::endl; }
     });
-    decoder.set_gpu_callback([&](IMFSample* sample,UINT w,UINT h) {
-        ++frames;gpuResult=gpu.render_surface(window,sample,w,h);
-        if(publish && GetTickCount64()-lastPublished>=33 && writer.open_existing()) {
-            std::vector<std::uint8_t> pixels;
-            HRESULT hr=gpu.download_1080(pixels);
-            if(FAILED(hr))gpuResult=hr;
-            else if(writer.write_nv12(pixels.data(),1920,1080,1920,frames,0))++published;
-            lastPublished=GetTickCount64();
+    decoder.set_gpu_callback([&](IMFSample* sample,UINT w,UINT h,s24::VideoColor color) {
+        ++frames;gpuResult=gpu.render_surface(window,sample,w,h,color);
+        if (publish) {
+            const HRESULT hr = output.publish(sample, w, h, color, frames);
+            if (hr == S_OK) ++published;
+            if (FAILED(hr)) publishResult = hr;
         }
     });
     auto start=std::chrono::steady_clock::now();
@@ -57,10 +63,13 @@ int main(int argc, char** argv) {
     }
     std::cout<<"published_frames="<<published<<std::endl;
     std::cout<<"hardware_decoder="<<decoder.hardware_active()<<std::endl;
+    std::cout<<"decoded_color="<<(decoder.color().bt709 ? "BT.709" : "BT.601")
+             <<(decoder.color().full_range ? " full" : " limited")<<std::endl;
     auto seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
     std::cout<<"decoded_frames="<<frames<<" seconds="<<seconds<<" fps="<<frames/seconds<<std::endl;
     closesocket(s);
     std::cout<<"gpu_hresult="<<std::hex<<static_cast<unsigned>(gpuResult)<<std::endl;
     DestroyWindow(window);
-    return frames>0&&SUCCEEDED(gpuResult)?0:6;
+    std::cout<<"publish_hresult="<<std::hex<<static_cast<unsigned>(publishResult)<<std::endl;
+    return frames>0&&SUCCEEDED(gpuResult)&&SUCCEEDED(publishResult)&&(!publish||published>0)?0:6;
 }

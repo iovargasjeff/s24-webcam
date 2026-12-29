@@ -45,6 +45,7 @@ add_executable(s24_webcam WIN32
   src/main.cpp
   src/App.cpp
   src/GpuPreview.cpp
+  src/VirtualCameraOutput.cpp
   src/AdbClient.cpp
   src/ControlChannel.cpp
   src/H264Decoder.cpp
@@ -72,7 +73,14 @@ add_executable(s24_camera_probe tests/camera_probe.cpp src/SharedFrame.cpp)
 target_include_directories(s24_camera_probe PRIVATE include)
 target_compile_definitions(s24_camera_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(s24_camera_probe PRIVATE mfplat mf mfuuid mfreadwrite ole32 advapi32)
-add_executable(s24_live_video tests/live_video.cpp src/SharedFrame.cpp src/GpuPreview.cpp src/ControlChannel.cpp src/H264Decoder.cpp src/VideoProtocol.cpp)
+add_dependencies(s24_camera_probe s24_vcam)
+foreach(fps IN ITEMS 30 60)
+  foreach(format IN ITEMS nv12 rgb)
+    add_test(NAME camera_${format}_${fps} COMMAND s24_camera_probe --direct 90 ${fps} ${format})
+    set_tests_properties(camera_${format}_${fps} PROPERTIES RUN_SERIAL TRUE TIMEOUT 15)
+  endforeach()
+endforeach()
+add_executable(s24_live_video tests/live_video.cpp src/SharedFrame.cpp src/GpuPreview.cpp src/VirtualCameraOutput.cpp src/ControlChannel.cpp src/H264Decoder.cpp src/VideoProtocol.cpp)
 target_include_directories(s24_live_video PRIVATE include src "${S24_WIL_INCLUDE_DIR}")
 target_compile_definitions(s24_live_video PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(s24_live_video PRIVATE d3d11 dxgi ws2_32 mfplat mf mfuuid ole32 advapi32)

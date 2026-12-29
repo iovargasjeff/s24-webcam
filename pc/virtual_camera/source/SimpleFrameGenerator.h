@@ -3,49 +3,24 @@
 //
 
 #pragma once
-#ifndef SIMPLE_FRAME_GENERATOR_H
-#define SIMPLE_FRAME_GENERATOR_H
 
 #include "SharedFrame.h"
+#include <cstdint>
 #include <string>
+#include <vector>
 
 class SimpleFrameGenerator
 {
 public:
-    SimpleFrameGenerator() = default;
-    ~SimpleFrameGenerator() {};
-
-    HRESULT Initialize(_In_ IMFMediaType* pMediaType, _In_ const std::wstring& mappingName, _In_ const std::wstring& userSid);
-
-    HRESULT CreateFrame(
-        _Inout_updates_bytes_(len) BYTE* pBuf,
-        _In_ DWORD len,
-        _In_ LONG pitch,
-        _In_ ULONG rgbMask);
-
-    // pixel format converter
-    static void RGB24ToYUY2(int R, int G, int B, BYTE* pY, BYTE* pU, BYTE* pV);
-    static void RGB24ToY(int R, int G, int B, BYTE* pY);
-    static void RGB32ToNV12(BYTE RGB1[8], BYTE RGB2[8], BYTE* pY1, BYTE* pY2, BYTE* pUV);
-
-    static HRESULT RGB32ToNV12Frame(_Inout_updates_bytes_(len) BYTE* pbBuff, ULONG cbBuff, long stride, UINT width, UINT height, BYTE* pbBuffOut, ULONG cbBuffOut, long strideOut);
+    HRESULT Initialize(IMFMediaType* mediaType, const std::wstring& mappingName, const std::wstring& userSid);
+    HRESULT CreateFrame(BYTE* scanline, BYTE* allocation, DWORD length, LONG pitch, ULONG rgbMask);
 
 private:
-    HRESULT _CreateRGB32Frame(
-        _Inout_updates_bytes_(len) BYTE* pBuf,
-        _In_ DWORD len,
-        _In_ LONG pitch,
-        _In_ DWORD width,
-        _In_ DWORD height,
-        _In_ ULONG rgbMask);
-
-    UINT32 m_width = 0;
-    UINT32 m_height = 0;
     GUID m_subType = GUID_NULL;
     std::wstring m_sharedMappingName;
     std::wstring m_sharedUserSid;
     s24::frames::SharedFrameReader m_frameReader;
-
+    std::vector<BYTE> m_scratch;
+    std::uint64_t m_lastSequence = 0;
+    bool m_producerAdvancing = false;
 };
-
-#endif

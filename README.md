@@ -95,7 +95,9 @@ Luego:
 4. Selecciona **S24 Webcam (Windows Virtual Camera)** en la videollamada.
 5. Mantén el receptor de PC abierto y transmitiendo. Si la lista de cámaras no se actualiza, cierra y vuelve a abrir la aplicación o pestaña.
 
-Windows Camera Frame Server recibió video real durante la validación. La comprobación específica de las versiones de OBS, Meet y Zoom sigue pendiente.
+En OBS, agrega un **Dispositivo de captura de video** y elige **S24 Webcam (Windows Virtual Camera)**. Con **Tipo de resolución/FPS → Personalizado**, selecciona **1920×1080** y los mismos FPS que en S24 Webcam: **30** o **60**. Si OBS ofrece **NV12**, selecciónalo. Para NV12, usa **Rec. 709** y **rango parcial** si configuras el color manualmente. La captura 4K conserva su resolución en la vista previa y sale a 1080p30 por la cámara virtual.
+
+Si actualizas una instalación anterior, cierra los programas que estén usando la cámara y vuelve a ejecutar el instalador como administrador para actualizar la fuente que carga Windows.
 
 Para desinstalar, ejecuta como administrador:
 

@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
     [switch]$Clean
@@ -49,9 +49,28 @@ cmake -S $pcRoot -B $buildDir -G Ninja `
     "-DCMAKE_BUILD_TYPE=$Configuration"
 if ($LASTEXITCODE -ne 0) { throw 'La configuración de CMake falló.' }
 $buildLog = Join-Path $buildDir 'build-output.log'
-cmake --build $buildDir --config $Configuration *> $buildLog
+cmake --build $buildDir --config $Configuration --target s24_vcam s24_camera_probe s24_protocol_tests *> $buildLog
 if ($LASTEXITCODE -ne 0) {
     Select-String -Path $buildLog -Pattern 'error C|fatal error|LNK[0-9]+|FAILED:' | Select-Object -Last 80 | ForEach-Object { Write-Host $_.Line }
-    throw "La compilación de S24 Webcam para PC falló. Registro: $buildLog"
+    throw "La compilación de S24VirtualCamera.dll falló. Registro: $buildLog"
 }
-Write-Host "Compilación lista: $(Join-Path $buildDir 'S24Webcam.exe')"
+
+$rustDir = Join-Path $repoRoot 'pc-rust'
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    throw 'No se encontró cargo (Rust). Instala rustup desde https://rustup.rs.'
+}
+Push-Location $rustDir
+try {
+    if ($Configuration -eq 'Release') {
+        cargo build --release
+        $rustExe = Join-Path $rustDir 'target\release\S24Webcam.exe'
+    } else {
+        cargo build
+        $rustExe = Join-Path $rustDir 'target\debug\S24Webcam.exe'
+    }
+    if ($LASTEXITCODE -ne 0) { throw 'La compilación Rust de S24Webcam.exe falló.' }
+} finally {
+    Pop-Location
+}
+Copy-Item -LiteralPath $rustExe -Destination (Join-Path $buildDir 'S24Webcam.exe') -Force
+Write-Host "Compilación híbrida lista: $(Join-Path $buildDir 'S24Webcam.exe') + $(Join-Path $buildDir 'S24VirtualCamera.dll')"

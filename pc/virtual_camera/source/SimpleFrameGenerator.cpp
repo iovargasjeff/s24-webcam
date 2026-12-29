@@ -2,169 +2,161 @@
 // Copyright (C) Microsoft Corporation. All rights reserved.
 //
 #include "pch.h"
-#include "SharedFrame.h"
 
-HRESULT SimpleFrameGenerator::Initialize(_In_ IMFMediaType* pMediaType, _In_ const std::wstring& mappingName, _In_ const std::wstring& userSid)
-{
-    RETURN_HR_IF_NULL(E_INVALIDARG, pMediaType);
+#include <algorithm>
 
-    RETURN_IF_FAILED(pMediaType->GetGUID(MF_MT_SUBTYPE, &m_subType));
-    if (m_subType != MFVideoFormat_RGB32 && m_subType != MFVideoFormat_NV12)
-    {
-        RETURN_HR_MSG(MF_E_UNSUPPORTED_FORMAT, "Unsupported format: %s", winrt::to_hstring(m_subType).data());
+namespace {
+using namespace s24::frames;
+
+std::uint32_t rgb709(int y, int red, int green, int blue, std::uint32_t alpha) noexcept {
+    const int luma = 298 * (y - 16) + 128;
+    const auto r = static_cast<std::uint32_t>(std::clamp((luma + red) >> 8, 0, 255));
+    const auto g = static_cast<std::uint32_t>(std::clamp((luma + green) >> 8, 0, 255));
+    const auto b = static_cast<std::uint32_t>(std::clamp((luma + blue) >> 8, 0, 255));
+    return alpha | (r << 16) | (g << 8) | b;
+}
+
+void bgra_to_nv12_bt709(const BYTE* bgra, BYTE* dstY, LONG pitch) noexcept {
+    BYTE* dstUV = dstY + static_cast<std::size_t>(pitch) * height;
+    const std::size_t rowBytes = static_cast<std::size_t>(width) * 4;
+    for (UINT y = 0; y < height; y += 2) {
+        const BYTE* topSrc = bgra + static_cast<std::size_t>(y) * rowBytes;
+        const BYTE* botSrc = topSrc + rowBytes;
+        BYTE* topY = dstY + static_cast<std::size_t>(y) * pitch;
+        BYTE* botY = topY + pitch;
+        BYTE* uvRow = dstUV + static_cast<std::size_t>(y / 2) * pitch;
+        for (UINT x = 0; x < width; x += 2) {
+            const BYTE* p00 = topSrc + x * 4;
+            const BYTE* p01 = p00 + 4;
+            const BYTE* p10 = botSrc + x * 4;
+            const BYTE* p11 = p10 + 4;
+
+            auto luma = [](const BYTE* p) noexcept -> BYTE {
+                // BT.709 Limited: Y = 16 + (47*R + 157*G + 16*B) / 256
+                const int val = 16 + ((47 * p[2] + 157 * p[1] + 16 * p[0] + 128) >> 8);
+                return static_cast<BYTE>(std::clamp(val, 16, 235));
+            };
+            topY[x] = luma(p00);
+            topY[x + 1] = luma(p01);
+            botY[x] = luma(p10);
+            botY[x + 1] = luma(p11);
+
+            const int rAvg = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
+            const int gAvg = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
+            const int bAvg = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
+            // BT.709 Limited Cb/Cr
+            const int cb = 128 + ((-26 * rAvg - 87 * gAvg + 112 * bAvg + 128) >> 8);
+            const int cr = 128 + ((112 * rAvg - 102 * gAvg - 10 * bAvg + 128) >> 8);
+            uvRow[x] = static_cast<BYTE>(std::clamp(cb, 16, 240));
+            uvRow[x + 1] = static_cast<BYTE>(std::clamp(cr, 16, 240));
+        }
     }
-    MFGetAttributeSize(pMediaType, MF_MT_FRAME_SIZE, &m_width, &m_height);
+}
+} // namespace
+
+HRESULT SimpleFrameGenerator::Initialize(IMFMediaType* mediaType, const std::wstring& mappingName,
+                                         const std::wstring& userSid)
+{
+    UINT32 frameWidth{}, frameHeight{};
+    RETURN_IF_FAILED(MFGetAttributeSize(mediaType, MF_MT_FRAME_SIZE, &frameWidth, &frameHeight));
+    RETURN_HR_IF(MF_E_INVALIDMEDIATYPE, frameWidth != width || frameHeight != height);
+    RETURN_IF_FAILED(mediaType->GetGUID(MF_MT_SUBTYPE, &m_subType));
+    RETURN_HR_IF(MF_E_UNSUPPORTED_FORMAT, m_subType != MFVideoFormat_NV12 && m_subType != MFVideoFormat_RGB32);
     m_sharedMappingName = mappingName;
     m_sharedUserSid = userSid;
-
+    m_lastSequence = 0;
+    m_producerAdvancing = false;
+    if (m_frameReader.open_or_create_global(mappingName, userSid)) {
+        m_frameReader.set_consumer_format(m_subType == MFVideoFormat_NV12 ? format_nv12 : format_bgra);
+    }
     return S_OK;
 }
 
-/*:
-   Writes to a buffer representing a 2D image.
-   Writes a different constant to each line based on row number and current time.
-   Assumes top down image, no negative stride and pBuf points to the begnning of the buffer of length len.
-   Param:
-   pBuf - pointer to beginning of buffer
-   pitch - line length in bytes
-   len - length of buffer in bytes
-*/
-HRESULT SimpleFrameGenerator::CreateFrame(
-    _Inout_updates_bytes_(len) BYTE* pBuf,
-    _In_ DWORD len,
-    _In_ LONG pitch,
-    _In_ ULONG rgbMask)
+HRESULT SimpleFrameGenerator::CreateFrame(BYTE* scanline, BYTE* allocation, DWORD length,
+                                          LONG pitch, ULONG rgbMask)
 {
-    RETURN_HR_IF_NULL(E_INVALIDARG, pBuf);
-    if (m_subType == MFVideoFormat_NV12)
-    {
-        s24::frames::fill_no_signal_nv12(pBuf, pitch, m_width, m_height);
-        if (m_frameReader.open_or_create_global(m_sharedMappingName, m_sharedUserSid))
-            (void)m_frameReader.copy_latest(pBuf, pitch, m_width, m_height);
-        return S_OK;
+    RETURN_HR_IF_NULL(E_INVALIDARG, scanline);
+    RETURN_HR_IF_NULL(E_INVALIDARG, allocation);
+    const bool nv12 = m_subType == MFVideoFormat_NV12;
+    const LONG rowBytes = width * (nv12 ? 1 : 4);
+    const auto stride = pitch < 0 ? -static_cast<std::ptrdiff_t>(pitch) : pitch;
+    RETURN_HR_IF(MF_E_BUFFERTOOSMALL, stride < rowBytes || (nv12 && pitch < 0));
+
+    const auto offset = scanline - allocation;
+    const auto lastRow = offset + static_cast<std::ptrdiff_t>(pitch) * (height - 1);
+    const auto end = nv12 ? offset + stride * (height + height / 2) : std::max(offset, lastRow) + rowBytes;
+    RETURN_HR_IF(MF_E_BUFFERTOOSMALL, std::min(offset, lastRow) < 0 || end > length);
+
+    const bool mapped = m_frameReader.open_or_create_global(m_sharedMappingName, m_sharedUserSid);
+    if (mapped) {
+        m_frameReader.set_consumer_format(nv12 ? format_nv12 : format_bgra);
+        // Short hybrid wait (max 2ms) only while producer is actively advancing frames.
+        if (m_producerAdvancing) {
+            m_frameReader.wait_for_new_frame(m_lastSequence, 2);
+        }
     }
-    if (m_subType == MFVideoFormat_RGB32)
-    {
-        const DWORD nv12Bytes = m_width * m_height * 3 / 2;
-        wil::unique_cotaskmem_ptr<BYTE[]> nv12 = wil::make_unique_cotaskmem_nothrow<BYTE[]>(nv12Bytes);
-        RETURN_IF_NULL_ALLOC(nv12.get());
-        s24::frames::fill_no_signal_nv12(nv12.get(), static_cast<LONG>(m_width), m_width, m_height);
-        if (m_frameReader.open_or_create_global(m_sharedMappingName, m_sharedUserSid))
-            (void)m_frameReader.copy_latest(nv12.get(), static_cast<LONG>(m_width), m_width, m_height);
-        const auto* yPlane = nv12.get();
-        const auto* uvPlane = yPlane + static_cast<std::size_t>(m_width) * m_height;
-        if (len < static_cast<DWORD>(abs(pitch) * m_height)) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
-        for (UINT y = 0; y < m_height; ++y)
-        {
-            auto* row = reinterpret_cast<std::uint32_t*>(pBuf + static_cast<std::size_t>(y) * pitch);
-            for (UINT x = 0; x < m_width; ++x)
-            {
-                const int yy = yPlane[static_cast<std::size_t>(y) * m_width + x] - 16;
-                const auto uv = (static_cast<std::size_t>(y / 2) * m_width) + (x & ~1u);
-                const int u = uvPlane[uv] - 128;
-                const int v = uvPlane[uv + 1] - 128;
-                const int c = std::max(0, yy);
-                const BYTE r = static_cast<BYTE>(std::clamp((298 * c + 459 * v + 128) >> 8, 0, 255));
-                const BYTE g = static_cast<BYTE>(std::clamp((298 * c - 100 * u - 208 * v + 128) >> 8, 0, 255));
-                const BYTE b = static_cast<BYTE>(std::clamp((298 * c + 541 * u + 128) >> 8, 0, 255));
-                row[x] = (static_cast<std::uint32_t>(rgbMask) & 0xff000000u) | (static_cast<std::uint32_t>(r) << 16) | (static_cast<std::uint32_t>(g) << 8) | b;
+
+    std::uint32_t fmt = format_none;
+    std::uint64_t seq = m_lastSequence;
+    auto updateSeq = [&](std::uint64_t nextSeq) noexcept {
+        m_producerAdvancing = (nextSeq != 0 && nextSeq != m_lastSequence);
+        m_lastSequence = nextSeq;
+    };
+
+    if (nv12) {
+        if (mapped && m_frameReader.copy_latest(scanline, pitch, width, height, format_nv12, &fmt, &seq)) {
+            updateSeq(seq);
+            return S_OK;
+        }
+        if (mapped) {
+            m_scratch.resize(bgra_bytes);
+            if (m_frameReader.copy_latest(m_scratch.data(), static_cast<LONG>(width * 4), width, height,
+                                          format_bgra, &fmt, &seq)) {
+                updateSeq(seq);
+                bgra_to_nv12_bt709(m_scratch.data(), scanline, pitch);
+                return S_OK;
             }
         }
+        m_producerAdvancing = false;
+        fill_no_signal_nv12(scanline, pitch, width, height);
         return S_OK;
     }
-    return MF_E_UNSUPPORTED_FORMAT;
 
-    return S_OK;
-}
-
-//////////////////////////////////////////////////
-// private
-
-HRESULT SimpleFrameGenerator::_CreateRGB32Frame(
-    _Inout_updates_bytes_(len) BYTE* pBuf,
-    _In_ DWORD len,
-    _In_ LONG pitch,
-    _In_ DWORD width,
-    _In_ DWORD height,
-    _In_ ULONG rgbMask )
-{
-    RETURN_HR_IF_NULL(E_INVALIDARG, pBuf);
-    if (len < (abs(pitch) * height ))
-    {
-        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    // Consumer negotiated RGB32 (BGRA layout). Fast path: zero-conversion copy when producer writes BGRA.
+    if (mapped && m_frameReader.copy_latest(scanline, pitch, width, height, format_bgra, &fmt, &seq)) {
+        updateSeq(seq);
+        return S_OK;
     }
 
-    LONGLONG curSysTimeInS = MFGetSystemTime() / (MFTIME)10000000;
-    int offset = curSysTimeInS % height;
+    // Fallback: producer wrote NV12 BT.709 Limited; convert to RGB32.
+    m_scratch.resize(frame_bytes);
+    if (!mapped || !m_frameReader.copy_latest(m_scratch.data(), static_cast<LONG>(width), width, height,
+                                              format_nv12, &fmt, &seq)) {
+        m_producerAdvancing = false;
+        fill_no_signal_bgra(scanline, pitch, width, height, static_cast<std::uint32_t>(rgbMask) & 0xff000000u);
+        return S_OK;
+    }
+    updateSeq(seq);
 
-    for (unsigned int r = 0; r < height; r++)
-    {
-        uint32_t* p = (uint32_t*)(pBuf + (r * pitch));
-        for (unsigned int c = 0; c < width; c++)
-        {
-            BYTE gray = (BYTE)(r + offset);
-            *p = ((uint32_t)gray << 16 | (uint32_t)gray << 8 | (uint32_t)gray) & rgbMask;
-            p++;
+    const auto alpha = static_cast<std::uint32_t>(rgbMask) & 0xff000000u;
+    const auto* yPlane = m_scratch.data();
+    const auto* uvPlane = yPlane + y_bytes;
+    for (UINT y = 0; y < height; y += 2) {
+        auto* top = reinterpret_cast<std::uint32_t*>(scanline + static_cast<std::ptrdiff_t>(y) * pitch);
+        auto* bottom = reinterpret_cast<std::uint32_t*>(scanline + static_cast<std::ptrdiff_t>(y + 1) * pitch);
+        const auto* luma = yPlane + y * width;
+        const auto* chroma = uvPlane + (y / 2) * width;
+        for (UINT x = 0; x < width; x += 2) {
+            const int u = chroma[x] - 128;
+            const int v = chroma[x + 1] - 128;
+            const int r = 459 * v;
+            const int g = -55 * u - 136 * v;
+            const int b = 541 * u;
+            top[x] = rgb709(luma[x], r, g, b, alpha);
+            top[x + 1] = rgb709(luma[x + 1], r, g, b, alpha);
+            bottom[x] = rgb709(luma[x + width], r, g, b, alpha);
+            bottom[x + 1] = rgb709(luma[x + width + 1], r, g, b, alpha);
         }
     }
-
-    return S_OK;
-}
-
-//////////////////////////////////////////////////
-// pixelFormatConverter
-
-void SimpleFrameGenerator::RGB24ToYUY2(int R, int G, int B, BYTE* pY, BYTE* pU, BYTE* pV)
-{
-    *pY = ((66 * R + 129 * G + 25 * B + 128) >> 8) + 16;
-    *pU = ((-38 * R - 74 * G + 112 * B + 128) >> 8) + 128;
-    *pV = ((112 * R - 94 * G - 18 * B + 128) >> 8) + 128;
-}
-
-void SimpleFrameGenerator::RGB24ToY(int R, int G, int B, BYTE* pY)
-{
-    *pY = ((66 * R + 129 * G + 25 * B + 128) >> 8) + 16;
-}
-
-void SimpleFrameGenerator::RGB32ToNV12(BYTE RGB1[8], BYTE RGB2[8], BYTE* pY1, BYTE* pY2, BYTE* pUV)
-{
-    RGB24ToYUY2(RGB1[2], RGB1[1], RGB1[0], pY1, pUV, pUV + 1);
-    RGB24ToY(RGB1[6], RGB1[5], RGB1[4], pY1 + 1);
-    RGB24ToYUY2(RGB2[2], RGB2[1], RGB2[0], pY2, pUV, pUV + 1);
-    RGB24ToY(RGB2[6], RGB2[5], RGB2[4], pY2 + 1);
-};
-
-//////////////////////////////////////////////////
-// FrameFormatConverter
-
-HRESULT SimpleFrameGenerator::RGB32ToNV12Frame(_Inout_updates_bytes_(len) BYTE* pbBuff, ULONG cbBuff, long stride, UINT width, UINT height, BYTE* pbBuffOut, ULONG cbBuffOut, long strideOut)
-{
-    do
-    {
-        RETURN_HR_IF(E_UNEXPECTED, width * 4 * height > cbBuff);
-        RETURN_HR_IF(E_UNEXPECTED, width * 1.5 * height > cbBuffOut);
-        RETURN_HR_IF_NULL(E_INVALIDARG, pbBuff);
-
-        RETURN_HR_IF_NULL(E_INVALIDARG, pbBuffOut);
-        for (DWORD h = 0; h < height - 1; h += 2)
-        {
-            BYTE* pRGB1 = h * stride + pbBuff;
-            BYTE* pRGB2 = (h + 1) * stride + pbBuff;
-            BYTE* pY1 = h * strideOut + pbBuffOut;
-            BYTE* pY2 = (h + 1) * strideOut + pbBuffOut;
-            BYTE* pUV = (h / 2 + height) * strideOut + pbBuffOut;
-
-            for (DWORD w = 0; w < width; w += 2)
-            {
-                RGB32ToNV12(pRGB1, pRGB2, pY1, pY2, pUV);
-                pRGB1 += 8;
-                pRGB2 += 8;
-                pY1 += 2;
-                pY2 += 2;
-                pUV += 2;
-            }
-        }
-    } while (FALSE);
-
     return S_OK;
 }

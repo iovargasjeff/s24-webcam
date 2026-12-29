@@ -1,15 +1,14 @@
 #include "GpuPreview.h"
+#include <d3d11_1.h>
 #include <algorithm>
-#include <cstring>
 namespace s24 {
 using Microsoft::WRL::ComPtr;
 void GpuPreview::reset() {
-    download_.Reset();staging_.Reset();surface_.Reset();
-    input_view_.Reset(); input_.Reset(); processor_.Reset(); enumerator_.Reset();
+    input_.Reset(); processor_.Reset(); enumerator_.Reset();
     swap_.Reset(); video_context_.Reset(); video_.Reset(); context_.Reset(); device_.Reset();
     width_=height_=output_width_=output_height_=0;
 }
-HRESULT GpuPreview::initialize(HWND window, UINT width, UINT height,ID3D11Device* external) {
+HRESULT GpuPreview::initialize(HWND window, UINT width, UINT height,VideoColor color,ID3D11Device* external) {
     reset();
     UINT flags=D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
     HRESULT hr=S_OK;
@@ -42,26 +41,30 @@ HRESULT GpuPreview::initialize(HWND window, UINT width, UINT height,ID3D11Device
     texture.ArraySize=1; texture.Format=DXGI_FORMAT_NV12; texture.SampleDesc.Count=1;
     texture.Usage=D3D11_USAGE_DEFAULT;
     if(FAILED(hr=device_->CreateTexture2D(&texture,nullptr,&input_))) return hr;
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC view{};
-    view.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
-    if(FAILED(hr=video_->CreateVideoProcessorInputView(input_.Get(),enumerator_.Get(),&view,&input_view_))) return hr;
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE color{};
-    color.YCbCr_Matrix=1; color.Nominal_Range=2; // BT.709, limited NV12.
-    video_context_->VideoProcessorSetStreamColorSpace(processor_.Get(),0,&color);
-    color={}; color.RGB_Range=0;
-    video_context_->VideoProcessorSetOutputColorSpace(processor_.Get(),&color);
+    ComPtr<ID3D11VideoContext1> colorContext;
+    if (SUCCEEDED(video_context_.As(&colorContext))) {
+        colorContext->VideoProcessorSetStreamColorSpace1(processor_.Get(), 0, color.dxgi());
+        colorContext->VideoProcessorSetOutputColorSpace1(processor_.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    } else {
+        const auto inputColor = color.d3d();
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE outputColor{};
+        outputColor.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+        video_context_->VideoProcessorSetStreamColorSpace(processor_.Get(), 0, &inputColor);
+        video_context_->VideoProcessorSetOutputColorSpace(processor_.Get(), &outputColor);
+    }
     video_context_->VideoProcessorSetStreamAutoProcessingMode(processor_.Get(),0,FALSE);
-    width_=width; height_=height;
+    width_=width; height_=height; color_=color;
     return S_OK;
 }
-HRESULT GpuPreview::render(HWND window,std::span<const std::uint8_t> nv12,UINT width,UINT height) {
+HRESULT GpuPreview::render(HWND window,std::span<const std::uint8_t> nv12,UINT width,UINT height,VideoColor color) {
     if(nv12.size()!=static_cast<size_t>(width)*height*3/2) return E_INVALIDARG;
     HRESULT hr=S_OK;
-    if(!device_ || width_!=width || height_!=height) if(FAILED(hr=initialize(window,width,height))) {reset();return hr;}
+    if(!device_ || width_!=width || height_!=height || color_!=color)
+        if(FAILED(hr=initialize(window,width,height,color))) {reset();return hr;}
     context_->UpdateSubresource(input_.Get(),0,nullptr,nv12.data(),width,0);
     return present(window,input_.Get(),0,width,height);
 }
-HRESULT GpuPreview::render_surface(HWND window,IMFSample* sample,UINT width,UINT height) {
+HRESULT GpuPreview::render_surface(HWND window,IMFSample* sample,UINT width,UINT height,VideoColor color) {
     ComPtr<IMFMediaBuffer> buffer;ComPtr<IMFDXGIBuffer> dxgi;
     ComPtr<ID3D11Texture2D> texture;ComPtr<ID3D11Device> device;
     HRESULT hr=sample->GetBufferByIndex(0,&buffer);UINT slice{};
@@ -70,12 +73,12 @@ HRESULT GpuPreview::render_surface(HWND window,IMFSample* sample,UINT width,UINT
     if(SUCCEEDED(hr))hr=dxgi->GetSubresourceIndex(&slice);
     if(FAILED(hr))return hr;
     texture->GetDevice(&device);
-    if(device_.Get()!=device.Get() || width_!=width || height_!=height)
-        if(FAILED(hr=initialize(window,width,height,device.Get())))return hr;
+    if(device_.Get()!=device.Get() || width_!=width || height_!=height || color_!=color)
+        if(FAILED(hr=initialize(window,width,height,color,device.Get()))) {reset();return hr;}
     return present(window,texture.Get(),slice,width,height);
 }
 HRESULT GpuPreview::present(HWND window,ID3D11Texture2D* input,UINT slice,UINT width,UINT height) {
-    HRESULT hr=S_OK;surface_=input;surface_slice_=slice;
+    HRESULT hr=S_OK;
     RECT bounds{}; GetClientRect(window,&bounds);
     const UINT outW=std::max<LONG>(1,bounds.right), outH=std::max<LONG>(1,bounds.bottom);
     if(outW!=output_width_ || outH!=output_height_) {
@@ -84,10 +87,8 @@ HRESULT GpuPreview::present(HWND window,ID3D11Texture2D* input,UINT slice,UINT w
     }
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDesc{};inputDesc.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
     inputDesc.Texture2D.ArraySlice=slice;
-    input_view_.Reset();
-    if(FAILED(hr=video_->CreateVideoProcessorInputView(input,enumerator_.Get(),&inputDesc,&input_view_)))return hr;
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE outputColor{};outputColor.RGB_Range=0;
-    video_context_->VideoProcessorSetOutputColorSpace(processor_.Get(),&outputColor);
+    ComPtr<ID3D11VideoProcessorInputView> inputView;
+    if(FAILED(hr=video_->CreateVideoProcessorInputView(input,enumerator_.Get(),&inputDesc,&inputView)))return hr;
     ComPtr<ID3D11Texture2D> back;
     if(FAILED(hr=swap_->GetBuffer(0,IID_PPV_ARGS(&back)))) return hr;
     ComPtr<ID3D11RenderTargetView> target;
@@ -105,41 +106,11 @@ HRESULT GpuPreview::present(HWND window,ID3D11Texture2D* input,UINT slice,UINT w
     video_context_->VideoProcessorSetStreamDestRect(processor_.Get(),0,TRUE,&destination);
     RECT full{0,0,static_cast<LONG>(outW),static_cast<LONG>(outH)};
     video_context_->VideoProcessorSetOutputTargetRect(processor_.Get(),TRUE,&full);
-    D3D11_VIDEO_PROCESSOR_STREAM stream{}; stream.Enable=TRUE; stream.pInputSurface=input_view_.Get();
+    D3D11_VIDEO_PROCESSOR_STREAM stream{}; stream.Enable=TRUE; stream.pInputSurface=inputView.Get();
     if(FAILED(hr=video_context_->VideoProcessorBlt(processor_.Get(),output.Get(),0,1,&stream))) return hr;
     hr=swap_->Present(0,DXGI_PRESENT_DO_NOT_WAIT);
     if(hr==DXGI_ERROR_WAS_STILL_DRAWING) return S_FALSE;
     if(FAILED(hr)) reset();
     return hr;
 }
-HRESULT GpuPreview::download_1080(std::vector<std::uint8_t>& result) {
-    if(!surface_ || !input_view_)return E_UNEXPECTED;
-    HRESULT hr=S_OK;
-    if(!download_) {
-        D3D11_TEXTURE2D_DESC desc{};desc.Width=1920;desc.Height=1080;desc.MipLevels=1;desc.ArraySize=1;
-        desc.SampleDesc.Count=1;desc.Format=DXGI_FORMAT_NV12;desc.BindFlags=D3D11_BIND_RENDER_TARGET;
-        if(FAILED(hr=device_->CreateTexture2D(&desc,nullptr,&download_)))return hr;
-        desc.BindFlags=0;desc.Usage=D3D11_USAGE_STAGING;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
-        if(FAILED(hr=device_->CreateTexture2D(&desc,nullptr,&staging_))){download_.Reset();return hr;}
-    }
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc{};desc.ViewDimension=D3D11_VPOV_DIMENSION_TEXTURE2D;
-    ComPtr<ID3D11VideoProcessorOutputView> view;
-    if(FAILED(hr=video_->CreateVideoProcessorOutputView(download_.Get(),enumerator_.Get(),&desc,&view)))return hr;
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE color{};color.YCbCr_Matrix=1;color.Nominal_Range=2;
-    video_context_->VideoProcessorSetOutputColorSpace(processor_.Get(),&color);
-    RECT source{0,0,static_cast<LONG>(width_),static_cast<LONG>(height_)},target{0,0,1920,1080};
-    video_context_->VideoProcessorSetStreamSourceRect(processor_.Get(),0,TRUE,&source);
-    video_context_->VideoProcessorSetStreamDestRect(processor_.Get(),0,TRUE,&target);
-    video_context_->VideoProcessorSetOutputTargetRect(processor_.Get(),TRUE,&target);
-    D3D11_VIDEO_PROCESSOR_STREAM stream{};stream.Enable=TRUE;stream.pInputSurface=input_view_.Get();
-    if(FAILED(hr=video_context_->VideoProcessorBlt(processor_.Get(),view.Get(),0,1,&stream)))return hr;
-    context_->CopyResource(staging_.Get(),download_.Get());
-    D3D11_MAPPED_SUBRESOURCE map{};
-    if(FAILED(hr=context_->Map(staging_.Get(),0,D3D11_MAP_READ,0,&map)))return hr;
-    result.resize(1920*1080*3/2);
-    const BYTE* data=static_cast<const BYTE*>(map.pData);
-    for(UINT row=0;row<1620;++row)std::memcpy(result.data()+static_cast<size_t>(row)*1920,data+static_cast<size_t>(row)*map.RowPitch,1920);
-    context_->Unmap(staging_.Get(),0);return S_OK;
-}
-
 }

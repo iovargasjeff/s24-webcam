@@ -114,7 +114,7 @@ class CameraStreamService : Service() {
 
     private val io = Executors.newCachedThreadPool { r -> Thread(r, "s24-webcam-io").apply { isDaemon = true } }
 
-    private val videoQueue = ArrayBlockingQueue<EncodedPacket>(3)
+    private val videoQueue = ArrayBlockingQueue<EncodedPacket>(12)
 
     private val sequence = AtomicInteger()
 
@@ -180,7 +180,10 @@ class CameraStreamService : Service() {
 
         }
 
-        if (running.compareAndSet(false, true)) startServers()
+        if (running.compareAndSet(false, true)) {
+            ServiceStateStore.setStarting()
+            startServers()
+        }
 
         return START_STICKY
 
@@ -205,6 +208,7 @@ class CameraStreamService : Service() {
         io.execute { videoWriterLoop() }
 
         updateNotification("Esperando conexión de la PC por USB")
+        ServiceStateStore.setWaitingForPc()
 
     }
 
@@ -220,7 +224,7 @@ class CameraStreamService : Service() {
 
             socket.soTimeout = 0
 
-            socket.setSendBufferSize(128 * 1024)
+            socket.setSendBufferSize(512 * 1024)
 
             val output = DataOutputStream(socket.outputStream)
 
@@ -239,6 +243,7 @@ class CameraStreamService : Service() {
             activeEngine?.requestKeyFrame()
 
             sendEvent("videoConnected", JSONObject())
+            ServiceStateStore.setConnections(videoConnected = true)
 
             try {
 
@@ -261,6 +266,7 @@ class CameraStreamService : Service() {
                 activeEngine?.stop()
 
                 sendEvent("videoDisconnected", JSONObject())
+                ServiceStateStore.setConnections(videoConnected = false)
 
             }
 
@@ -285,6 +291,7 @@ class CameraStreamService : Service() {
                 val writer = BufferedWriter(OutputStreamWriter(socket.outputStream, Charsets.UTF_8))
 
                 controlWriter = writer
+                ServiceStateStore.setConnections(controlConnected = true)
 
                 while (running.get()) {
 
@@ -319,6 +326,7 @@ class CameraStreamService : Service() {
             } finally {
 
                 if (controlWriter != null) controlWriter = null
+                ServiceStateStore.setConnections(controlConnected = false)
 
                 runCatching { socket.close() }
 
@@ -555,9 +563,8 @@ class CameraStreamService : Service() {
             "stop" -> {
 
                 activeEngine?.stop()
-
                 activeEngine = null
-
+                ServiceStateStore.setCaptureStopped()
                 sendResponse(requestId, true, extra = JSONObject().put("state", "stopped"))
 
             }
@@ -581,6 +588,7 @@ class CameraStreamService : Service() {
         if (success) {
 
             updateNotification("Transmitiendo ${engine.width}×${engine.height} @ ${engine.fps} FPS")
+            ServiceStateStore.setStreaming(engine.option.id, engine.width, engine.height, engine.fps, engine.bitrate)
 
             sendEvent("captureStarted", JSONObject().put("cameraId", engine.option.id)
 
@@ -591,8 +599,8 @@ class CameraStreamService : Service() {
         } else {
 
             sendEvent("captureError", JSONObject().put("message", error ?: "Camera2 failed"))
-
             updateNotification(error ?: "Error al iniciar la cámara")
+            ServiceStateStore.setError(error ?: "Error al iniciar la cámara")
 
         }
 
@@ -630,16 +638,12 @@ class CameraStreamService : Service() {
 
         if (awaitingKeyFrame && packet.kind == Protocol.PACKET_FRAME && !keyFrame) return
 
-        if (videoQueue.remainingCapacity() == 0) {
-
+        val isOverdue = videoQueue.peek()?.let { System.nanoTime() - it.enqueuedNs > 150_000_000L } == true
+        if (videoQueue.remainingCapacity() == 0 || isOverdue) {
             videoQueue.clear()
-
             awaitingKeyFrame = true
-
             engine?.requestKeyFrame()
-
             if (!keyFrame) return
-
         }
 
         if (keyFrame && packet.kind == Protocol.PACKET_FRAME && awaitingKeyFrame) {
@@ -701,8 +705,9 @@ class CameraStreamService : Service() {
     private fun reportError(error: Throwable) {
 
         android.util.Log.e("S24Webcam", "Session failure", error)
-
-        sendEvent("error", JSONObject().put("message", error.message ?: error.javaClass.simpleName))
+        val msg = error.message ?: error.javaClass.simpleName
+        ServiceStateStore.setError(msg)
+        sendEvent("error", JSONObject().put("message", msg))
 
     }
 
@@ -813,7 +818,7 @@ class CameraStreamService : Service() {
         cameraThread.quitSafely()
 
         releaseCpuWakeLock()
-
+        ServiceStateStore.setStopped()
         super.onDestroy()
 
     }
@@ -833,6 +838,7 @@ private data class EncodedPacket(
     val timestampUs: Long,
 
     val bytes: ByteArray,
+    val enqueuedNs: Long = System.nanoTime(),
 
 )
 
@@ -922,7 +928,7 @@ private class CaptureEngine(
 
     val fps: Int,
 
-    private val bitrate: Int,
+    val bitrate: Int,
 
     private var settings: CaptureSettings,
 
@@ -1384,7 +1390,7 @@ private class CaptureEngine(
         if (now - lastStatsMs >= 1000) {
 
             val fpsNow = count * 1000 / (now - lastStatsMs).coerceAtLeast(1)
-
+            ServiceStateStore.setLiveFps(fpsNow.toInt())
             frameCount.set(0); lastStatsMs = now
 
             // The service UI and desktop can inspect delivered FPS through the receiver counters.

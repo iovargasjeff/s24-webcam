@@ -3,13 +3,13 @@
 #include <WinSock2.h>
 #include <Windows.h>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
-#include "SharedFrame.h"
 #include "GpuPreview.h"
 
 namespace s24 {
@@ -46,7 +46,6 @@ private:
     void send_command(const std::string& json);
     void post_status(std::wstring text);
     void post_metrics(std::wstring text);
-    void update_preview(const std::vector<std::uint8_t>& nv12, UINT width, UINT height);
     void present_preview();
     void refresh_profile_controls();
     void save_profile();
@@ -82,14 +81,20 @@ private:
     mutable std::mutex settings_mutex_;
     std::vector<CameraInfo> cameras_;
     std::vector<std::wstring> device_serials_;
-    struct PreviewFrame { std::vector<std::uint8_t> nv12; Microsoft::WRL::ComPtr<IMFSample> sample; UINT width{},height{}; };
-    std::shared_ptr<const PreviewFrame> latest_frame_, presented_frame_;
+    struct PreviewFrame {
+        std::vector<std::uint8_t> nv12;
+        Microsoft::WRL::ComPtr<IMFSample> sample;
+        UINT width{}, height{};
+        VideoColor color{};
+        std::uint64_t sequence{};
+    };
+    std::shared_ptr<const PreviewFrame> latest_frame_, presented_frame_, pending_camera_frame_;
     GpuPreview gpu_preview_;
-    ULONGLONG last_publish_{};
     RECT last_preview_bounds_{};
     bool gpu_error_reported_{};
     mutable std::mutex preview_mutex_;
-    frames::SharedFrameWriter frame_writer_;
+    std::condition_variable camera_frame_ready_;
+    bool clear_camera_frame_{};
     std::wstring settings_file_;
     std::wstring saved_serial_;
     std::wstring saved_camera_;

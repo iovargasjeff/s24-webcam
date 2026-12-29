@@ -10,6 +10,7 @@ node_modules/
 .kotlin/
 **/build/
 **/out/
+pc-rust/target/
 android/local.properties
 *.user
 *.suo
@@ -30,6 +31,7 @@ Thumbs.db
 *.log
 **/s24-*.txt
 **/settings.ini
+**/settings.toml
 .env
 .env.*
 !.env.example
